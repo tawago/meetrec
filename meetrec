@@ -1,0 +1,10 @@
+#!/bin/bash
+# Records a meeting from the terminal: system audio + default microphone, mixed into one mp3. Ctrl+C to stop.
+# Output: $MEETREC_DIR, else the folder chosen in the menu bar app, else ~/Desktop/meetrec
+# Uses the MeetRec app (build it with `make`): the copy next to this script, else /Applications.
+here="$(cd "$(dirname "$0")" && pwd)"
+for app in "$here/MeetRec.app" /Applications/MeetRec.app; do
+    [ -x "$app/Contents/MacOS/MeetRec" ] && exec "$app/Contents/MacOS/MeetRec" --cli "$@"
+done
+echo "meetrec: MeetRec.app not found. Build it with: make" >&2
+exit 1
