@@ -9,7 +9,7 @@ A macOS menu bar app that records meetings: everything your Mac plays (system au
 - The MP3 is written as it records, so it's playable at any moment. A crash, force quit or power loss costs at most the last second.
 - If the microphone gets unplugged or system audio capture drops, it reconnects on its own and keeps going.
 
-Requires macOS 14 or later.
+Requires macOS 14.2 or later.
 
 ## Install
 
@@ -30,12 +30,9 @@ make install
 
 ## First run
 
-macOS asks for two permissions:
+Click **Start Recording**. macOS asks twice, once for the microphone and once for system audio. Click **Allow** both times. That's all: no restart, no trip to System Settings.
 
-1. **Microphone**: allow it when prompted.
-2. **Screen & System Audio Recording**: needed to capture system audio. Enable MeetRec in System Settings > Privacy & Security, then quit and reopen MeetRec. Only audio is recorded; the screen isn't.
-
-macOS ties these permissions to the app's signature. If you have an Apple Development or Developer ID certificate in your keychain, `make` signs with it and the permissions survive rebuilds. Without one the app is signed ad hoc, and macOS asks again after every rebuild or update. If the toggle in System Settings is on but MeetRec still says it has no permission, remove MeetRec from that list and allow it again.
+macOS ties these permissions to the app's signature. If you have an Apple Development or Developer ID certificate in your keychain, `make` signs with it and the permissions survive rebuilds. Without one the app is signed ad hoc, and macOS asks again after every rebuild or update.
 
 ## From the terminal
 

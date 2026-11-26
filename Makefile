@@ -13,7 +13,7 @@ $(APP): MeetRec.swift Info.plist
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS
 	cp Info.plist $(APP)/Contents/
-	swiftc -swift-version 5 -O -target $(ARCH)-apple-macos14.0 MeetRec.swift \
+	swiftc -swift-version 5 -O -target $(ARCH)-apple-macos14.2 MeetRec.swift \
 		-import-objc-header $(BREW)/include/lame/lame.h \
 		$(BREW)/lib/libmp3lame.a $(BREW)/lib/libmpg123.a \
 		-o $(APP)/Contents/MacOS/MeetRec || { rm -rf $(APP); exit 1; }

@@ -1,4 +1,4 @@
-// MeetRec: a menu bar app that records a meeting - system audio (ScreenCaptureKit) + default
+// MeetRec: a menu bar app that records a meeting - system audio (a Core Audio tap) + default
 // microphone, mixed into ONE mp3. Start and stop it from the menu bar.
 // Output: ~/Desktop/meetrec/meeting-YYYYMMDD-HHMMSS.mp3 (the folder can be changed from the menu).
 //
@@ -14,7 +14,7 @@
 //   so the two inputs cannot shift against each other.
 import AppKit
 import AVFoundation
-import ScreenCaptureKit
+import CoreAudio
 import ServiceManagement
 
 let rate = 48000          // Hz, for both inputs and the mp3
@@ -38,6 +38,7 @@ final class Track {
     var peak: Float = 0                     // loudest sample since the last status update
     var heard = false                       // has delivered anything but silence
     var bad = false                         // has complained about an unusable format
+    var down = false, kick = 0              // watchdog: reported as stalled / last restart position
 
     init(_ name: String, channels: Int) {
         self.name = name
@@ -68,8 +69,82 @@ final class Track {
     }
 }
 
+/// Everything the Mac plays, through a Core Audio process tap (macOS 14.2+). Needs only the
+/// "System Audio Recording" permission, which macOS asks for once on first use.
+/// Delivers 48 kHz stereo float with the host time of each buffer's first sample.
+final class SystemTap {
+    var tap = AudioObjectID(kAudioObjectUnknown)
+    var device = AudioObjectID(kAudioObjectUnknown)
+    var proc: AudioDeviceIOProcID?
+
+    static func property<T>(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ initial: T) throws -> T {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var value = initial, size = UInt32(MemoryLayout<T>.size)
+        let err = AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &value)
+        if err != noErr { throw Fail("Core Audio error \(err) reading property \(sel)") }
+        return value
+    }
+
+    func start(on queue: DispatchQueue, _ deliver: @escaping (AVAudioPCMBuffer, UInt64) -> Void) throws {
+        // A private tap on all processes' output, without muting it.
+        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
+        desc.uuid = UUID()
+        desc.isPrivate = true
+        desc.muteBehavior = .unmuted
+        var err = AudioHardwareCreateProcessTap(desc, &tap)
+        if err != noErr { throw Fail("cannot tap system audio (Core Audio error \(err))") }
+
+        // The tap is read through a private aggregate device, clocked by the current output device.
+        let output = try Self.property(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultSystemOutputDevice, AudioObjectID(kAudioObjectUnknown))
+        let outputUID = try Self.property(output, kAudioDevicePropertyDeviceUID, nil as Unmanaged<CFString>?)?.takeRetainedValue() as String? ?? ""
+        let cfg: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "MeetRec system audio",
+            kAudioAggregateDeviceUIDKey: UUID().uuidString,
+            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
+            kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true, kAudioSubTapUIDKey: desc.uuid.uuidString]],
+        ]
+        err = AudioHardwareCreateAggregateDevice(cfg as CFDictionary, &device)
+        if err != noErr { stop(); throw Fail("cannot open system audio (Core Audio error \(err))") }
+
+        var asbd = try Self.property(tap, kAudioTapPropertyFormat, AudioStreamBasicDescription())
+        guard let inFormat = AVAudioFormat(streamDescription: &asbd),
+              let outFormat = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 2),
+              let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
+            stop(); throw Fail("system audio has an unusable format (\(asbd.mSampleRate) Hz, \(asbd.mChannelsPerFrame) ch)")
+        }
+        let ratio = outFormat.sampleRate / inFormat.sampleRate
+
+        err = AudioDeviceCreateIOProcIDWithBlock(&proc, device, queue) { _, input, inputTime, _, _ in
+            guard inputTime.pointee.mFlags.contains(.hostTimeValid),
+                  let inBuf = AVAudioPCMBuffer(pcmFormat: inFormat, bufferListNoCopy: input, deallocator: nil),
+                  inBuf.frameLength > 0,
+                  let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: AVAudioFrameCount(Double(inBuf.frameLength) * ratio) + 64)
+            else { return }
+            var given = false
+            converter.convert(to: outBuf, error: nil) { _, status in
+                if given { status.pointee = .noDataNow; return nil }
+                given = true; status.pointee = .haveData; return inBuf
+            }
+            if outBuf.frameLength > 0 { deliver(outBuf, inputTime.pointee.mHostTime) }
+        }
+        if err != noErr { stop(); throw Fail("cannot read system audio (Core Audio error \(err))") }
+        err = AudioDeviceStart(device, proc)
+        if err != noErr { stop(); throw Fail("cannot start system audio (Core Audio error \(err))") }
+    }
+
+    func stop() {
+        if let p = proc { AudioDeviceStop(device, p); AudioDeviceDestroyIOProcID(device, p); proc = nil }
+        if device != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(device); device = AudioObjectID(kAudioObjectUnknown) }
+        if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap); tap = AudioObjectID(kAudioObjectUnknown) }
+    }
+}
+
 /// One recording, from start to stop. Make a new one for each recording.
-final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
+final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     /// Called on the main thread: a status line every second, a message, or the end (with an error, or nil).
     var onStatus: (String) -> Void = { _ in }
     var onMessage: (String) -> Void = { _ in }
@@ -87,36 +162,26 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     var mp3 = [UInt8](repeating: 0, count: 16384)
     var l = [Float](repeating: 0, count: 4800), r = [Float](repeating: 0, count: 4800)
     var micClock: CMClock?        // the clock microphone timestamps are in
-    var micDown = false, micKick = 0, ticks = 0
+    var ticks = 0
     var timer: DispatchSourceTimer?
 
     var now: Int { Int(CMTimeSubtract(CMClockGetTime(host), t0).seconds * Double(rate)) }
 
     func message(_ s: String) { DispatchQueue.main.async { self.onMessage(s) } }
 
-    /// Puts one captured buffer on the timeline. `pts` is the host time of its first sample.
-    func put(_ sb: CMSampleBuffer, pts: CMTime, on t: Track) {
-        let n = sb.numSamples
-        guard !ended, t0.isValid, n > 0, let f = sb.formatDescription?.audioStreamBasicDescription else { return }
-        guard f.mFormatID == kAudioFormatLinearPCM, f.mFormatFlags & kAudioFormatFlagIsFloat != 0,
-              f.mBitsPerChannel == 32, Int(f.mSampleRate) == rate else {
-            if !t.bad { t.bad = true; message("\(t.name) arrives in an unexpected format (\(f.mSampleRate) Hz, \(f.mBitsPerChannel) bit) - not recorded") }
-            return
-        }
+    /// Puts `n` captured samples on the timeline. `pts` is the host time of the first one,
+    /// `sample(c, i)` reads sample `i` of channel `c`.
+    func put(_ n: Int, pts: CMTime, on t: Track, _ sample: (Int, Int) -> Float) {
+        guard !ended, t0.isValid, n > 0 else { return }
         let stamp = Int((CMTimeSubtract(pts, t0).seconds * Double(rate)).rounded())
         guard let m = t.place(n, stamp: stamp, now: now, done: done) else { return }
         if t.next + m > done + ringSize { drain(to: t.next + m - ringSize) }   // ring full (we stalled)
         if ended { return }                                                     // ...and writing that failed
-        try? sb.withAudioBufferList { list, _ in
-            for (c, ring) in t.ch.enumerated() {
-                let b = list[min(c, list.count - 1)]                     // planar: one buffer per channel
-                let step = list.count > 1 ? 1 : Int(b.mNumberChannels)   // interleaved: channels side by side
-                guard let p = b.mData?.assumingMemoryBound(to: Float.self), Int(b.mDataByteSize) >= n * step * 4 else { return }
-                for i in 0..<m where t.next + i >= done {
-                    let v = p[min(i, n - 1) * step + min(c, step - 1)]
-                    ring[(t.next + i) & (ringSize - 1)] = v
-                    t.peak = max(t.peak, abs(v))
-                }
+        for (c, ring) in t.ch.enumerated() {
+            for i in 0..<m where t.next + i >= done {
+                let v = sample(c, min(i, n - 1))
+                ring[(t.next + i) & (ringSize - 1)] = v
+                t.peak = max(t.peak, abs(v))
             }
         }
         if t.peak > 0 { t.heard = true }
@@ -154,7 +219,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         }
     }
 
-    /// Every 100 ms: encode what is due. Every second: status update and microphone watchdog.
+    /// Every 100 ms: encode what is due. Every second: status update and input watchdog.
     func tick() {
         drain(to: now - lag)
         ticks += 1
@@ -166,14 +231,16 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         mic.peak = 0; sys.peak = 0
         // A live microphone always has some noise. Pure silence means it is muted or blocked: say so early.
         if ticks == 50 && !mic.heard { message("The microphone is delivering only silence (muted, or no permission?)") }
-        // And it never stops on its own. No buffers for 3 s = unplugged or stuck: reopen the default one.
-        let quiet = now - mic.next > 3 * rate
-        if quiet && now - micKick > 3 * rate {
-            micKick = now
-            if !micDown { micDown = true; message("No audio from the microphone - reconnecting") }
-            DispatchQueue.main.async { if !self.q.sync(execute: { self.ended }) { try? self.startMic() } }
-        } else if !quiet && micDown {
-            micDown = false; message("Microphone is back")
+        // Both inputs deliver buffers all the time, silent or not. None for 3 s = unplugged or stuck: reopen.
+        for (t, restart) in [(mic, { @MainActor in try self.startMic() }), (sys, { @MainActor in try self.startSys() })] {
+            let quiet = now - t.next > 3 * rate
+            if quiet && now - t.kick > 3 * rate {
+                t.kick = now
+                if !t.down { t.down = true; message("No audio from the \(t.name) - reconnecting") }
+                DispatchQueue.main.async { if !self.q.sync(execute: { self.ended }) { try? restart() } }
+            } else if !quiet && t.down {
+                t.down = false; message("The \(t.name) is back")
+            }
         }
     }
 
@@ -220,52 +287,25 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
         if !warn.isEmpty { message(warn.joined(separator: " ")) }
         DispatchQueue.main.async {
             self.session?.stopRunning()
-            self.stream?.stopCapture { _ in }
-            self.stream = nil
+            self.tap?.stop()
             self.onEnd(error)
         }
     }
 
     // MARK: inputs (started and restarted on the main thread)
 
-    var stream: SCStream?
+    var tap: SystemTap?
     var session: AVCaptureSession?
 
     /// System audio, 48 kHz stereo float.
-    @MainActor func startSys() async throws {
-        let content = try await within(15, "system audio capture did not start") {
-            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+    @MainActor func startSys() throws {
+        tap?.stop()
+        let t = SystemTap()
+        try t.start(on: q) { [unowned self] buf, hostTime in
+            guard let data = buf.floatChannelData else { return }
+            put(Int(buf.frameLength), pts: CMClockMakeHostTimeFromSystemUnits(hostTime), on: sys) { c, i in data[c][i] }
         }
-        guard let display = content.displays.first else { throw Fail("no display to capture from") }
-        let cfg = SCStreamConfiguration()
-        cfg.capturesAudio = true    // everything the Mac plays
-        cfg.sampleRate = rate
-        cfg.channelCount = 2
-        // SCStream always captures video too; keep it negligible.
-        cfg.width = 2; cfg.height = 2
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-        let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
-        try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: q)
-        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
-        try await s.startCapture()
-        if q.sync(execute: { ended }) { try? await s.stopCapture(); return }
-        stream = s
-    }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        if type == .audio { put(sb, pts: sb.presentationTimeStamp, on: sys) }
-    }
-
-    /// The stream died (display gone, sleep, ...). Keep recording the microphone and retry until it is back.
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Task { @MainActor in
-            guard stream === self.stream else { return }   // not the current stream: already being replaced
-            self.stream = nil
-            message("System audio capture stopped (\(error.localizedDescription)) - reconnecting")
-            while !q.sync(execute: { ended }) {
-                do { try await startSys(); return message("System audio is back") } catch { try? await Task.sleep(nanoseconds: 2_000_000_000) }
-            }
-        }
+        tap = t
     }
 
     /// Default microphone. AVFoundation converts whatever the device delivers to 48 kHz mono float.
@@ -288,40 +328,34 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudio
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let clock = micClock else { return }
-        put(sb, pts: CMSyncConvertTime(sb.presentationTimeStamp, from: clock, to: host), on: mic)
+        guard let clock = micClock, let f = sb.formatDescription?.audioStreamBasicDescription else { return }
+        guard f.mFormatID == kAudioFormatLinearPCM, f.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              f.mBitsPerChannel == 32, Int(f.mSampleRate) == rate else {
+            if !mic.bad { mic.bad = true; message("The microphone arrives in an unexpected format (\(f.mSampleRate) Hz, \(f.mBitsPerChannel) bit) - not recorded") }
+            return
+        }
+        let n = sb.numSamples
+        let pts = CMSyncConvertTime(sb.presentationTimeStamp, from: clock, to: host)
+        try? sb.withAudioBufferList { list, _ in
+            let b = list[0], step = Int(b.mNumberChannels)   // mono; if interleaved, take the first channel
+            guard let p = b.mData?.assumingMemoryBound(to: Float.self), Int(b.mDataByteSize) >= n * step * 4 else { return }
+            put(n, pts: pts, on: mic) { _, i in p[i * step] }
+        }
     }
 
-    /// Checks permissions, starts both inputs, and only then creates the file: no input, no file.
+    /// Checks the microphone permission, starts both inputs, and only then creates the file: no input, no file.
+    /// The system audio permission is asked by macOS itself when the tap starts.
     @MainActor func start(in dir: String) async throws {
         guard await AVCaptureDevice.requestAccess(for: .audio) else {
             throw Fail("No microphone permission. Allow MeetRec in System Settings > Privacy & Security > Microphone.")
         }
-        if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess()
-            throw Fail("MeetRec needs permission to record system audio. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording, then quit and reopen MeetRec.")
-        }
-        do { try await startSys() } catch { throw Fail("Cannot capture system audio: \(error.localizedDescription)") }
-        do { try startMic() } catch { stream?.stopCapture { _ in }; stream = nil; throw error }
-        do { try q.sync { try begin(in: dir) } } catch {
-            session?.stopRunning(); stream?.stopCapture { _ in }; stream = nil; throw error
-        }
+        try startSys()
+        do { try startMic() } catch { tap?.stop(); throw error }
+        do { try q.sync { try begin(in: dir) } } catch { session?.stopRunning(); tap?.stop(); throw error }
     }
 
     /// Stops the recording and waits until the file is complete.
     func stop() { q.sync { finish() } }
-}
-
-/// Runs `op`, but gives up after `seconds` (the system permission prompt can make it hang).
-@MainActor func within<T>(_ seconds: Double, _ what: String, _ op: @escaping () async throws -> T) async throws -> T {
-    try await withCheckedThrowingContinuation { (c: CheckedContinuation<T, Error>) in
-        var resumed = false
-        func once(_ r: Result<T, Error>) { if !resumed { resumed = true; c.resume(with: r) } }
-        Task { @MainActor in
-            do { once(.success(try await op())) } catch { once(.failure(error)) }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { once(.failure(Fail("\(what) within \(Int(seconds)) s"))) }
-    }
 }
 
 // MARK: - menu bar
@@ -423,8 +457,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 try await r.start(in: dir)
                 recorder = r
-                // An idle machine must not sleep mid-recording, nor its display (system audio capture stops without one).
-                awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled], reason: "recording a meeting")
+                // An idle machine must not sleep mid-recording.
+                awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: "recording a meeting")
                 setStatus("● 00:00:00   recording to " + (r.path as NSString).lastPathComponent)
             } catch {
                 setStatus("")
@@ -507,7 +541,7 @@ func cli() -> Never {
         do { try await r.start(in: dir) } catch { fputs("meetrec: \(error.localizedDescription)\n", stderr); exit(1) }
         print("recording to \(r.path)  (Ctrl+C to stop)")
     }
-    let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleDisplaySleepDisabled], reason: "recording a meeting")
+    let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated], reason: "recording a meeting")
     withExtendedLifetime((sources, awake)) { RunLoop.main.run() }
     exit(0)
 }
