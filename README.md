@@ -35,7 +35,7 @@ macOS asks for two permissions:
 1. **Microphone**: allow it when prompted.
 2. **Screen & System Audio Recording**: needed to capture system audio. Enable MeetRec in System Settings > Privacy & Security, then quit and reopen MeetRec. Only audio is recorded; the screen isn't.
 
-Because the app is built locally and not notarized, macOS may ask for these again after you rebuild or update it.
+macOS ties these permissions to the app's signature. If you have an Apple Development or Developer ID certificate in your keychain, `make` signs with it and the permissions survive rebuilds. Without one the app is signed ad hoc, and macOS asks again after every rebuild or update. If the toggle in System Settings is on but MeetRec still says it has no permission, remove MeetRec from that list and allow it again.
 
 ## From the terminal
 

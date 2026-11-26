@@ -1,6 +1,10 @@
 BREW := $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)
 ARCH := $(shell uname -m)
 APP  := MeetRec.app
+# Sign with your Apple Development / Developer ID certificate if you have one: macOS then keeps the
+# microphone and system audio permissions across rebuilds. Without one, ad-hoc (asks again after each build).
+SIGN ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -m1 -oE '[0-9A-F]{40} "(Developer ID Application|Apple Development)' | cut -c1-40)
+SIGN := $(if $(SIGN),$(SIGN),-)
 
 all: $(APP)
 
@@ -13,7 +17,7 @@ $(APP): MeetRec.swift Info.plist
 		-import-objc-header $(BREW)/include/lame/lame.h \
 		$(BREW)/lib/libmp3lame.a $(BREW)/lib/libmpg123.a \
 		-o $(APP)/Contents/MacOS/MeetRec || { rm -rf $(APP); exit 1; }
-	codesign --force --sign - $(APP)
+	codesign --force --sign $(SIGN) $(APP)
 
 install: $(APP)
 	-pkill -x MeetRec
