@@ -2,6 +2,8 @@
 
 A macOS menu bar app that records meetings: everything your Mac plays (system audio) plus your microphone, mixed into one MP3.
 
+<img src="docs/demo.gif" width="490" alt="MeetRec menu: start recording, timer in the menu bar, stop and save">
+
 - Start and stop from the menu bar icon. While recording, the icon turns red and shows the elapsed time.
 - Recordings go to `~/Desktop/meetrec` by default. Change the folder from the menu.
 - The MP3 is written as it records, so it's playable at any moment. A crash, force quit or power loss costs at most the last second.
