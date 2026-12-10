@@ -85,7 +85,12 @@ final class SystemTap {
         return value
     }
 
-    func start(on queue: DispatchQueue, _ deliver: @escaping (AVAudioPCMBuffer, UInt64) -> Void) throws {
+    var rateListener: AudioObjectPropertyListenerBlock?
+    var listenQueue: DispatchQueue?
+
+    /// `onRateChange` is called on the main thread when the device rate changes: restart then.
+    func start(on queue: DispatchQueue, onRateChange: @escaping () -> Void, _ deliver: @escaping (AVAudioPCMBuffer, UInt64) -> Void) throws {
+        listenQueue = queue
         // A private tap on all processes' output, without muting it.
         let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
         desc.uuid = UUID()
@@ -110,7 +115,22 @@ final class SystemTap {
         err = AudioHardwareCreateAggregateDevice(cfg as CFDictionary, &device)
         if err != noErr { stop(); throw Fail("cannot open system audio (Core Audio error \(err))") }
 
+        // The tap reports its own format, but buffers arrive at the aggregate device's rate, which
+        // follows the output device. A Bluetooth headset whose mic is in use drops to 16 kHz (HFP)
+        // while the tap still says 48 kHz: trusting the tap then plays the other side ~3x too fast.
         var asbd = try Self.property(tap, kAudioTapPropertyFormat, AudioStreamBasicDescription())
+        let deviceRate = try Self.property(device, kAudioDevicePropertyNominalSampleRate, Float64(0))
+        if deviceRate > 0 { asbd.mSampleRate = deviceRate }
+        // If the rate changes while recording (the headset switches profile), start over.
+        var rateAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                                  mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let started = asbd.mSampleRate, dev = device
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in
+            if let r = try? Self.property(dev, kAudioDevicePropertyNominalSampleRate, Float64(0)), r > 0, r != started {
+                DispatchQueue.main.async(execute: onRateChange)
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(device, &rateAddr, queue, listener) == noErr { rateListener = listener }
         guard let inFormat = AVAudioFormat(streamDescription: &asbd),
               let outFormat = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 2),
               let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
@@ -137,6 +157,12 @@ final class SystemTap {
     }
 
     func stop() {
+        if let l = rateListener, let lq = listenQueue {
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                                  mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectRemovePropertyListenerBlock(device, &addr, lq, l)
+            rateListener = nil
+        }
         if let p = proc { AudioDeviceStop(device, p); AudioDeviceDestroyIOProcID(device, p); proc = nil }
         if device != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(device); device = AudioObjectID(kAudioObjectUnknown) }
         if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap); tap = AudioObjectID(kAudioObjectUnknown) }
@@ -301,7 +327,12 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     @MainActor func startSys() throws {
         tap?.stop()
         let t = SystemTap()
-        try t.start(on: q) { [unowned self] buf, hostTime in
+        try t.start(on: q, onRateChange: { [weak self, weak t] in
+            // Only the tap that is still current restarts, and only while recording.
+            guard let self, let t, self.tap === t, !self.q.sync(execute: { self.ended }) else { return }
+            self.message("System audio format changed - reconnecting")
+            try? self.startSys()
+        }) { [unowned self] buf, hostTime in
             guard let data = buf.floatChannelData else { return }
             put(Int(buf.frameLength), pts: CMClockMakeHostTimeFromSystemUnits(hostTime), on: sys) { c, i in data[c][i] }
         }
